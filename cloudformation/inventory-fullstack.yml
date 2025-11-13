@@ -1,0 +1,706 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Cloud Inventory System (DynamoDB + Lambda + API GW + SNS + Cognito + optional Amplify)
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: { default: "Environment" }
+        Parameters: [Environment, AppName, DeploymentRegion]
+      - Label: { default: "Alerts (SNS)" }
+        Parameters: [EmailForAlerts]
+      - Label: { default: "Cognito (Auth)" }
+        Parameters: [CognitoDomainPrefix]
+      - Label: { default: "Amplify (Optional)" }
+        Parameters: [GitHubRepo, GitHubOAuthToken, AmplifyBranch]
+    ParameterLabels:
+      Environment: { default: "Environment (dev/prod)" }
+      AppName: { default: "Application Name" }
+      DeploymentRegion: { default: "Region (must match stack region)" }
+      EmailForAlerts: { default: "Email for Low-Stock Alerts" }
+      CognitoDomainPrefix: { default: "Cognito Domain Prefix (globally unique)" }
+      GitHubRepo: { default: "GitHub Repository URL (optional)" }
+      GitHubOAuthToken: { default: "GitHub PAT (optional)" }
+      AmplifyBranch: { default: "Git Branch (optional)" }
+
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, prod]
+  AppName:
+    Type: String
+    Default: cloudinv
+  DeploymentRegion:
+    Type: String
+    Default: us-east-1
+    AllowedPattern: "^[a-z]{2}-[a-z]+-\\d$"
+    Description: Must match the region you deploy the stack to.
+  EmailForAlerts:
+    Type: String
+    Description: Email address to receive low-stock alerts.
+  CognitoDomainPrefix:
+    Type: String
+    AllowedPattern: "^[a-z0-9-]{5,40}$"
+    Description: Globally-unique domain prefix for Cognito Hosted UI (e.g., yourbrand-inventory).
+  GitHubRepo:
+    Type: String
+    Default: ""
+    Description: Optional. Full GitHub repo URL for Amplify (leave blank to skip Amplify).
+  GitHubOAuthToken:
+    Type: String
+    NoEcho: true
+    Default: ""
+    Description: Optional. GitHub Personal Access Token (classic) with 'repo' scope (leave blank to skip Amplify).
+  AmplifyBranch:
+    Type: String
+    Default: main
+    Description: Git branch to connect.
+
+Conditions:
+  UseAmplify: !And
+    - !Not [!Equals [!Ref GitHubRepo, ""]]
+    - !Not [!Equals [!Ref GitHubOAuthToken, ""]]
+
+Resources:
+  ########################################
+  # DynamoDB
+  ########################################
+  InventoryTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub ${AppName}-Inventory-${Environment}
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: shopId
+          AttributeType: S
+        - AttributeName: productId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: shopId
+          KeyType: HASH
+        - AttributeName: productId
+          KeyType: RANGE
+      SSESpecification:
+        SSEEnabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+
+  ########################################
+  # SNS for Low-Stock Alerts
+  ########################################
+  LowStockTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub ${AppName}-LowStock-${Environment}
+
+  LowStockSubscriptionEmail:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn: !Ref LowStockTopic
+      Protocol: email
+      Endpoint: !Ref EmailForAlerts
+
+  ########################################
+  # IAM Role for Lambda
+  ########################################
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${AppName}-LambdaRole-${Environment}
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: [lambda.amazonaws.com] }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: DdbSnsPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: DdbAccess
+                Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Query
+                Resource: !GetAtt InventoryTable.Arn
+              - Sid: DdbQueryIndex # future-proof if you add GSIs
+                Effect: Allow
+                Action: dynamodb:Query
+                Resource: !Sub ${InventoryTable.Arn}/index/*
+              - Sid: SnsPublish
+                Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref LowStockTopic
+
+  ########################################
+  # Lambda (Node.js 20) — robust validation & errors
+  ########################################
+  InventoryLambda:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub ${AppName}-Api-${Environment}
+      Runtime: nodejs20.x
+      Handler: index.handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: 15
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref InventoryTable
+          SNS_TOPIC_ARN: !Ref LowStockTopic
+          AWS_NODEJS_CONNECTION_REUSE_ENABLED: "1"
+      Code:
+        ZipFile: |
+          'use strict';
+          const AWS = require('aws-sdk');
+          const ddb = new AWS.DynamoDB();
+          const sns = new AWS.SNS();
+          const TABLE = process.env.TABLE_NAME;
+          const TOPIC_ARN = process.env.SNS_TOPIC_ARN;
+
+          const ok = (body, status = 200) => ({
+            statusCode: status,
+            headers: {
+              "Access-Control-Allow-Origin": "*",
+              "Access-Control-Allow-Headers": "Content-Type,Authorization",
+              "Access-Control-Allow-Methods": "GET,POST,PUT,DELETE,OPTIONS",
+              "Content-Type": "application/json"
+            },
+            body: JSON.stringify(body)
+          });
+
+          const bad = (msg, status = 400, detail) => ok({ error: msg, ...(detail ? { detail } : {}) }, status);
+
+          const parseJsonSafe = (str) => {
+            if (!str) return {};
+            try { return JSON.parse(str); } catch (e) { return { __parseError: e.message }; }
+          };
+
+          const requireFields = (obj, fields) => {
+            const missing = fields.filter(f => obj[f] === undefined || obj[f] === null || obj[f] === "");
+            return missing.length ? `Missing required field(s): ${missing.join(", ")}` : null;
+          };
+
+          exports.handler = async (event) => {
+            try {
+              // Preflight
+              if (event.httpMethod === 'OPTIONS') {
+                return ok({ ok: true });
+              }
+
+              const { httpMethod, resource, pathParameters } = event;
+
+              if (httpMethod === 'POST' && resource === '/inventory') {
+                const payload = parseJsonSafe(event.body);
+                if (payload.__parseError) return bad('Invalid JSON body', 400, payload.__parseError);
+
+                const err = requireFields(payload, ['shopId','productId','productName','quantity','threshold','price']);
+                if (err) return bad(err, 400);
+
+                // Type checks
+                const q = Number(payload.quantity);
+                const t = Number(payload.threshold);
+                const p = Number(payload.price);
+                if ([q,t,p].some(n => Number.isNaN(n) || n < 0)) return bad('quantity, threshold, price must be non-negative numbers', 400);
+
+                // Put with condition to avoid overwrite
+                try {
+                  await ddb.putItem({
+                    TableName: TABLE,
+                    Item: {
+                      shopId: { S: String(payload.shopId) },
+                      productId: { S: String(payload.productId) },
+                      productName: { S: String(payload.productName) },
+                      quantity: { N: String(q) },
+                      threshold: { N: String(t) },
+                      price: { N: String(p) },
+                      lastUpdated: { S: new Date().toISOString() }
+                    },
+                    ConditionExpression: 'attribute_not_exists(shopId) AND attribute_not_exists(productId)'
+                  }).promise();
+                } catch (e) {
+                  if (e && e.code === 'ConditionalCheckFailedException') {
+                    return bad('Product already exists for this shop', 409);
+                  }
+                  throw e;
+                }
+
+                if (q < t) {
+                  await sns.publish({
+                    TopicArn: TOPIC_ARN,
+                    Subject: 'Low Stock Alert',
+                    Message: `Item ${payload.productName} (${payload.productId}) is below threshold. Qty: ${q}, Threshold: ${t}`
+                  }).promise();
+                }
+
+                return ok({ message: 'Product added' }, 201);
+              }
+
+              if (httpMethod === 'GET' && resource === '/inventory/{shopId}') {
+                const shopId = pathParameters && pathParameters.shopId;
+                if (!shopId) return bad('shopId required');
+
+                const res = await ddb.query({
+                  TableName: TABLE,
+                  KeyConditionExpression: 'shopId = :s',
+                  ExpressionAttributeValues: { ':s': { S: String(shopId) } }
+                }).promise();
+
+                const items = (res.Items || []).map(i => ({
+                  shopId: i.shopId.S,
+                  productId: i.productId.S,
+                  productName: i.productName.S,
+                  quantity: Number(i.quantity.N),
+                  threshold: Number(i.threshold.N),
+                  price: Number(i.price.N),
+                  lastUpdated: i.lastUpdated.S
+                }));
+
+                return ok(items);
+              }
+
+              if (httpMethod === 'PUT' && resource === '/inventory/{shopId}/{productId}') {
+                const { shopId, productId } = pathParameters || {};
+                if (!shopId || !productId) return bad('shopId and productId required');
+
+                const body = parseJsonSafe(event.body);
+                if (body.__parseError) return bad('Invalid JSON body', 400, body.__parseError);
+                if (body.quantity === undefined || body.quantity === null) return bad('quantity required', 400);
+
+                const newQty = Number(body.quantity);
+                if (Number.isNaN(newQty) || newQty < 0) return bad('quantity must be a non-negative number', 400);
+
+                const current = await ddb.getItem({
+                  TableName: TABLE,
+                  Key: { shopId: { S: String(shopId) }, productId: { S: String(productId) } }
+                }).promise();
+
+                if (!current.Item) return bad('Product not found', 404);
+
+                const threshold = Number(current.Item.threshold.N);
+                const productName = current.Item.productName.S;
+
+                await ddb.updateItem({
+                  TableName: TABLE,
+                  Key: { shopId: { S: String(shopId) }, productId: { S: String(productId) } },
+                  UpdateExpression: 'SET quantity = :q, lastUpdated = :d',
+                  ExpressionAttributeValues: {
+                    ':q': { N: String(newQty) },
+                    ':d': { S: new Date().toISOString() }
+                  }
+                }).promise();
+
+                if (newQty < threshold) {
+                  await sns.publish({
+                    TopicArn: TOPIC_ARN,
+                    Subject: 'Low Stock Alert',
+                    Message: `Item ${productName} (${productId}) is below threshold. Qty: ${newQty}, Threshold: ${threshold}`
+                  }).promise();
+                }
+
+                return ok({ message: 'Quantity updated' });
+              }
+
+              if (httpMethod === 'DELETE' && resource === '/inventory/{shopId}/{productId}') {
+                const { shopId, productId } = pathParameters || {};
+                if (!shopId || !productId) return bad('shopId and productId required');
+
+                // Ensure exists
+                const current = await ddb.getItem({
+                  TableName: TABLE,
+                  Key: { shopId: { S: String(shopId) }, productId: { S: String(productId) } }
+                }).promise();
+                if (!current.Item) return bad('Product not found', 404);
+
+                await ddb.deleteItem({
+                  TableName: TABLE,
+                  Key: { shopId: { S: String(shopId) }, productId: { S: String(productId) } }
+                }).promise();
+
+                return ok({ message: 'Deleted' });
+              }
+
+              return bad('Not found', 404);
+            } catch (err) {
+              console.error('Unhandled error', err);
+              const status = (err && err.statusCode) || 500;
+              return ok({ error: 'Internal Server Error', detail: err.message || String(err) }, status);
+            }
+          };
+
+  ########################################
+  # API Gateway (REST) + Cognito Authorizer + CORS
+  ########################################
+  InventoryApi:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: !Sub ${AppName}-Api-${Environment}
+      EndpointConfiguration: { Types: [REGIONAL] }
+
+  InventoryResourceInventory:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref InventoryApi
+      ParentId: !GetAtt InventoryApi.RootResourceId
+      PathPart: inventory
+
+  InventoryResourceShop:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref InventoryApi
+      ParentId: !Ref InventoryResourceInventory
+      PathPart: "{shopId}"
+
+  InventoryResourceProduct:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref InventoryApi
+      ParentId: !Ref InventoryResourceShop
+      PathPart: "{productId}"
+
+  # Cognito Authorizer
+  ApiCognitoAuthorizer:
+    Type: AWS::ApiGateway::Authorizer
+    Properties:
+      Name: !Sub ${AppName}-CognitoAuth-${Environment}
+      Type: COGNITO_USER_POOLS
+      RestApiId: !Ref InventoryApi
+      IdentitySource: method.request.header.Authorization
+      ProviderARNs:
+        - !GetAtt UserPool.Arn
+
+  # OPTIONS (CORS) helpers
+  OptionsInventory:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref InventoryApi
+      ResourceId: !Ref InventoryResourceInventory
+      HttpMethod: OPTIONS
+      AuthorizationType: NONE
+      Integration:
+        Type: MOCK
+        RequestTemplates: { "application/json": "{\"statusCode\": 200}" }
+        IntegrationResponses:
+          - StatusCode: 200
+            ResponseParameters:
+              method.response.header.Access-Control-Allow-Headers: "'Content-Type,Authorization'"
+              method.response.header.Access-Control-Allow-Methods: "'GET,POST,PUT,DELETE,OPTIONS'"
+              method.response.header.Access-Control-Allow-Origin: "'*'"
+            ResponseTemplates: { "application/json": "" }
+      MethodResponses:
+        - StatusCode: 200
+          ResponseParameters:
+            method.response.header.Access-Control-Allow-Headers: true
+            method.response.header.Access-Control-Allow-Methods: true
+            method.response.header.Access-Control-Allow-Origin: true
+
+  OptionsShop:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref InventoryApi
+      ResourceId: !Ref InventoryResourceShop
+      HttpMethod: OPTIONS
+      AuthorizationType: NONE
+      Integration:
+        Type: MOCK
+        RequestTemplates: { "application/json": "{\"statusCode\": 200}" }
+        IntegrationResponses:
+          - StatusCode: 200
+            ResponseParameters:
+              method.response.header.Access-Control-Allow-Headers: "'Content-Type,Authorization'"
+              method.response.header.Access-Control-Allow-Methods: "'GET,POST,PUT,DELETE,OPTIONS'"
+              method.response.header.Access-Control-Allow-Origin: "'*'"
+            ResponseTemplates: { "application/json": "" }
+      MethodResponses:
+        - StatusCode: 200
+          ResponseParameters:
+            method.response.header.Access-Control-Allow-Headers: true
+            method.response.header.Access-Control-Allow-Methods: true
+            method.response.header.Access-Control-Allow-Origin: true
+
+  OptionsProduct:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref InventoryApi
+      ResourceId: !Ref InventoryResourceProduct
+      HttpMethod: OPTIONS
+      AuthorizationType: NONE
+      Integration:
+        Type: MOCK
+        RequestTemplates: { "application/json": "{\"statusCode\": 200}" }
+        IntegrationResponses:
+          - StatusCode: 200
+            ResponseParameters:
+              method.response.header.Access-Control-Allow-Headers: "'Content-Type,Authorization'"
+              method.response.header.Access-Control-Allow-Methods: "'GET,POST,PUT,DELETE,OPTIONS'"
+              method.response.header.Access-Control-Allow-Origin: "'*'"
+            ResponseTemplates: { "application/json": "" }
+      MethodResponses:
+        - StatusCode: 200
+          ResponseParameters:
+            method.response.header.Access-Control-Allow-Headers: true
+            method.response.header.Access-Control-Allow-Methods: true
+            method.response.header.Access-Control-Allow-Origin: true
+
+  # Methods with Cognito auth
+  PostInventory:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref InventoryApi
+      ResourceId: !Ref InventoryResourceInventory
+      HttpMethod: POST
+      AuthorizationType: COGNITO_USER_POOLS
+      AuthorizerId: !Ref ApiCognitoAuthorizer
+      Integration:
+        IntegrationHttpMethod: POST
+        Type: AWS_PROXY
+        Uri: !Sub arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${InventoryLambda.Arn}/invocations
+
+  GetInventoryByShop:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref InventoryApi
+      ResourceId: !Ref InventoryResourceShop
+      HttpMethod: GET
+      AuthorizationType: COGNITO_USER_POOLS
+      AuthorizerId: !Ref ApiCognitoAuthorizer
+      RequestParameters:
+        method.request.path.shopId: true
+      Integration:
+        IntegrationHttpMethod: POST
+        Type: AWS_PROXY
+        Uri: !Sub arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${InventoryLambda.Arn}/invocations
+
+  PutInventoryProduct:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref InventoryApi
+      ResourceId: !Ref InventoryResourceProduct
+      HttpMethod: PUT
+      AuthorizationType: COGNITO_USER_POOLS
+      AuthorizerId: !Ref ApiCognitoAuthorizer
+      RequestParameters:
+        method.request.path.shopId: true
+        method.request.path.productId: true
+      Integration:
+        IntegrationHttpMethod: POST
+        Type: AWS_PROXY
+        Uri: !Sub arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${InventoryLambda.Arn}/invocations
+
+  DeleteInventoryProduct:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref InventoryApi
+      ResourceId: !Ref InventoryResourceProduct
+      HttpMethod: DELETE
+      AuthorizationType: COGNITO_USER_POOLS
+      AuthorizerId: !Ref ApiCognitoAuthorizer
+      RequestParameters:
+        method.request.path.shopId: true
+        method.request.path.productId: true
+      Integration:
+        IntegrationHttpMethod: POST
+        Type: AWS_PROXY
+        Uri: !Sub arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${InventoryLambda.Arn}/invocations
+
+  ApiInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref InventoryLambda
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${InventoryApi}/*/*/*
+
+  ApiDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn:
+      - PostInventory
+      - GetInventoryByShop
+      - PutInventoryProduct
+      - DeleteInventoryProduct
+      - OptionsInventory
+      - OptionsShop
+      - OptionsProduct
+    Properties:
+      RestApiId: !Ref InventoryApi
+      StageName: !Ref Environment
+
+  ########################################
+  # Cognito (User Pool + App Client + Domain + Identity Pool)
+  ########################################
+  UserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub ${AppName}-users-${Environment}
+      AutoVerifiedAttributes: [email]
+      UsernameAttributes: [email]
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+          RequireUppercase: true
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: verified_email
+            Priority: 1
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: false
+      Schema:
+        - Name: email
+          Required: true
+          Mutable: true
+
+  UserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub ${AppName}-web-${Environment}
+      UserPoolId: !Ref UserPool
+      GenerateSecret: false
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows: [code]
+      AllowedOAuthScopes: [email, openid, profile]
+      CallbackURLs:
+        - !Sub https://localhost/callback
+      LogoutURLs:
+        - !Sub https://localhost/logout
+      SupportedIdentityProviders: [COGNITO]
+
+  UserPoolDomain:
+    Type: AWS::Cognito::UserPoolDomain
+    Properties:
+      Domain: !Ref CognitoDomainPrefix
+      UserPoolId: !Ref UserPool
+
+  IdentityPool:
+    Type: AWS::Cognito::IdentityPool
+    Properties:
+      IdentityPoolName: !Sub ${AppName}-idp-${Environment}
+      AllowUnauthenticatedIdentities: false
+      CognitoIdentityProviders:
+        - ClientId: !Ref UserPoolClient
+          ProviderName: !GetAtt UserPool.ProviderName
+
+  CognitoAuthRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${AppName}-CognitoAuthRole-${Environment}
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Federated: cognito-identity.amazonaws.com }
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                cognito-identity.amazonaws.com:aud: !Ref IdentityPool
+              ForAnyValue:StringLike:
+                cognito-identity.amazonaws.com:amr: authenticated
+      Policies:
+        - PolicyName: ApiInvoke
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: execute-api:Invoke
+                Resource: !Sub arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${InventoryApi}/${Environment}/*/*
+
+  IdentityPoolRoleAttachment:
+    Type: AWS::Cognito::IdentityPoolRoleAttachment
+    Properties:
+      IdentityPoolId: !Ref IdentityPool
+      Roles:
+        authenticated: !GetAtt CognitoAuthRole.Arn
+
+  ########################################
+  # Optional Amplify Hosting (connect to GitHub)
+  ########################################
+  AmplifyServiceRole:
+    Condition: UseAmplify
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${AppName}-AmplifyServiceRole-${Environment}
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: amplify.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AdministratorAccess-Amplify
+
+  AmplifyApp:
+    Condition: UseAmplify
+    Type: AWS::Amplify::App
+    Properties:
+      Name: !Sub ${AppName}-frontend-${Environment}
+      Repository: !Ref GitHubRepo
+      OauthToken: !Ref GitHubOAuthToken
+      IAMServiceRole: !GetAtt AmplifyServiceRole.Arn
+      EnvironmentVariables:
+        - Name: REACT_APP_API_URL
+          Value: !Sub https://${InventoryApi}.execute-api.${AWS::Region}.amazonaws.com/${Environment}
+        - Name: REACT_APP_COGNITO_USER_POOL_ID
+          Value: !Ref UserPool
+        - Name: REACT_APP_COGNITO_APP_CLIENT_ID
+          Value: !Ref UserPoolClient
+        - Name: REACT_APP_COGNITO_IDENTITY_POOL_ID
+          Value: !Ref IdentityPool
+        - Name: REACT_APP_REGION
+          Value: !Ref DeploymentRegion
+      BuildSpec: |
+        version: 1
+        applications:
+          - frontend:
+              phases:
+                preBuild:
+                  commands:
+                    - npm ci
+                build:
+                  commands:
+                    - npm run build
+              artifacts:
+                baseDirectory: build
+                files:
+                  - "**/*"
+              cache:
+                paths:
+                  - node_modules/**/*
+
+  AmplifyBranchRes:
+    Condition: UseAmplify
+    Type: AWS::Amplify::Branch
+    Properties:
+      AppId: !Ref AmplifyApp
+      BranchName: !Ref AmplifyBranch
+      EnableAutoBuild: true
+
+Outputs:
+  ApiBaseUrl:
+    Description: API base URL
+    Value: !Sub https://${InventoryApi}.execute-api.${AWS::Region}.amazonaws.com/${Environment}
+  DynamoTable:
+    Description: DynamoDB table name
+    Value: !Ref InventoryTable
+  SnsTopicArn:
+    Description: SNS topic for low-stock alerts
+    Value: !Ref LowStockTopic
+  CognitoUserPoolId:
+    Value: !Ref UserPool
+  CognitoAppClientId:
+    Value: !Ref UserPoolClient
+  CognitoIdentityPoolId:
+    Value: !Ref IdentityPool
+  CognitoHostedUi:
+    Value: !Sub https://${CognitoDomainPrefix}.auth.${AWS::Region}.amazoncognito.com/login
+  AmplifyAppUrl:
+    Condition: UseAmplify
+    Value: !Sub https://main.${AmplifyApp}.amplifyapp.com
+    Description: If Amplify enabled, this will be the app domain (after first build).
+

@@ -1,0 +1,17 @@
+{
+  "Parameters": {
+    "Environment": "dev",
+    "AppName": "cloudinv",
+    "DeploymentRegion": "us-east-1",
+    "EmailForAlerts": "nikg40010@gmail.com",
+    "CognitoDomainPrefix": "yourbrand-inventory-dev",
+    "GitHubRepo": "",
+    "GitHubOAuthToken": "",
+    "AmplifyBranch": "main"
+  },
+  "Capabilities": [
+    "CAPABILITY_NAMED_IAM"
+  ],
+  "StackName": "CloudInv-FullStack-Dev",
+  "Region": "us-east-1"
+}
